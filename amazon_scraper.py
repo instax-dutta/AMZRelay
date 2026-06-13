@@ -4,6 +4,7 @@ import urllib.parse
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional
 from dataclasses import dataclass, field
+from collections import OrderedDict
 import aiohttp
 from bs4 import BeautifulSoup
 from config import Config
@@ -22,17 +23,30 @@ HEADERS = {
     "Cache-Control": "max-age=0",
 }
 
+USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/121.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2.1 Safari/605.1.15",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36 Edg/121.0.0.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36",
+]
+
 @dataclass
 class CacheEntry:
     content: str
     timestamp: datetime
 
 class AmazonScraper:
+    MAX_CACHE_SIZE = 50
+
     def __init__(self):
         self.config = Config()
         self.session: Optional[aiohttp.ClientSession] = None
-        self._cache: Dict[str, CacheEntry] = {}
+        self._cache: OrderedDict[str, CacheEntry] = OrderedDict()
         self._semaphore = asyncio.Semaphore(self.config.REQUEST_CONCURRENCY)
+        self.last_error: Optional[str] = None
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self.session is None or self.session.closed:
@@ -44,20 +58,38 @@ class AmazonScraper:
         if cache_entry:
             if datetime.now() - cache_entry.timestamp < timedelta(minutes=self.config.CACHE_TTL_MINUTES):
                 log.debug(f"cache hit: {url[:60]}")
+                self._cache.move_to_end(url)
                 return cache_entry.content
             else:
                 del self._cache[url]
 
         return await self._fetch_url(url)
 
+    def _cache_set(self, url: str, content: str):
+        self._cache[url] = CacheEntry(content=content, timestamp=datetime.now())
+        self._cache.move_to_end(url)
+        while len(self._cache) > self.MAX_CACHE_SIZE:
+            self._cache.popitem(last=False)
+
+    def _evict_expired_cache(self):
+        ttl = timedelta(minutes=self.config.CACHE_TTL_MINUTES)
+        now = datetime.now()
+        expired = [k for k, v in self._cache.items() if now - v.timestamp >= ttl]
+        for k in expired:
+            del self._cache[k]
+
     async def _fetch_url(self, url: str) -> Optional[str]:
         async with self._semaphore:
             try:
                 session = await self._get_session()
-                async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                # Rotate user agent per request to reduce block rate
+                headers = HEADERS.copy()
+                import random
+                headers["User-Agent"] = random.choice(USER_AGENTS)
+                async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as resp:
                     if resp.status == 200:
                         content = await resp.text()
-                        self._cache[url] = CacheEntry(content=content, timestamp=datetime.now())
+                        self._cache_set(url, content)
                         return content
                     else:
                         log.warning(f"fetch failed [{resp.status}]: {url[:60]}")
@@ -70,21 +102,35 @@ class AmazonScraper:
                 return None
 
     async def search_amazon(self, term: str) -> bool:
+        self.last_error = None
         try:
             log.info(f"searching Amazon for '{term}'")
             search_url = f"{self.config.AMAZON_BASE_URL}/s?k={urllib.parse.quote(term)}"
             content = await self._fetch_url(search_url)
             if not content:
                 log.error("search page fetch failed")
+                self.last_error = "Failed to fetch Amazon search page (network error or timeout)"
                 return False
+            
+            # Check for CAPTCHA/Block
+            content_lower = content.lower()
+            if "captcha" in content_lower or "robot check" in content_lower or "api-services-support@amazon.com" in content_lower:
+                log.error("Amazon CAPTCHA / bot detection page encountered")
+                self.last_error = "Amazon blocked the request (CAPTCHA / Robot check encountered)"
+                return False
+
             soup = BeautifulSoup(content, 'lxml')
             if not soup.find_all('div', {'data-component-type': 's-search-result'}):
+                soup.decompose()
                 log.error("no search results found in page")
+                self.last_error = "No search results found on the Amazon page"
                 return False
+            soup.decompose()
             self._last_search_content = content
             return True
         except Exception as e:
             log.error(f"search failed: {e}")
+            self.last_error = f"Unexpected error during search: {e}"
             return False
 
     @staticmethod
@@ -174,6 +220,8 @@ class AmazonScraper:
                 if info['title'] or info['url']:
                     results.append(info)
 
+            soup.decompose()
+            del self._last_search_content
             log.info(f"extracted {len(results)} products from search")
         except Exception as e:
             log.error(f"extraction error: {e}")
@@ -181,6 +229,7 @@ class AmazonScraper:
         return results
 
     async def get_product_details(self, url: str) -> Dict:
+        soup = None
         try:
             content = await self._fetch_cached_or_new(url)
             if not content:
@@ -250,6 +299,9 @@ class AmazonScraper:
         except Exception as e:
             log.warning(f"failed to get details for {url[:60]}: {e}")
             return {'url': url, 'error': str(e)}
+        finally:
+            if soup is not None:
+                soup.decompose()
 
     def _check_badge_in_html(self, soup, *text_values: str) -> bool:
         if not text_values:
@@ -285,12 +337,8 @@ class AmazonScraper:
         hits = []
         log.info(f"analyzing {len(products)} products concurrently")
 
-        tasks = []
-        for i, info in enumerate(products):
-            if info.get('url'):
-                tasks.append(self.get_product_details(info['url']))
-            else:
-                tasks.append(asyncio.sleep(0))
+        products_with_urls = [p for p in products if p.get('url')]
+        tasks = [self.get_product_details(p['url']) for p in products_with_urls]
 
         details_list = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -305,10 +353,12 @@ class AmazonScraper:
                 'availability': ''
             }
 
-            if i < len(details_list) and isinstance(details_list[i], dict):
-                d = details_list[i]
-                if 'error' not in d:
-                    data.update(d)
+            if info.get('url'):
+                url_index = next((idx for idx, p in enumerate(products_with_urls) if p['url'] == info['url']), None)
+                if url_index is not None and url_index < len(details_list) and isinstance(details_list[url_index], dict):
+                    d = details_list[url_index]
+                    if 'error' not in d:
+                        data.update(d)
 
             has_replacement = data.get('service_replacement_badge')
             text = f"{data.get('title','')} {data.get('description','')} {data.get('return_policy','')}".lower()
@@ -343,3 +393,6 @@ class AmazonScraper:
     async def close(self):
         if self.session and not self.session.closed:
             await self.session.close()
+        self._cache.clear()
+        if hasattr(self, '_last_search_content'):
+            del self._last_search_content

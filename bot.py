@@ -5,7 +5,7 @@ import signal
 import logging
 from logging.handlers import RotatingFileHandler
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -47,6 +47,20 @@ if not TOKEN or TOKEN == "your_discord_bot_token_here":
 bot = commands.Bot(intents=discord.Intents.default())
 
 
+@tasks.loop(minutes=30)
+async def update_presence():
+    try:
+        await bot.change_presence(
+            activity=discord.Activity(
+                type=discord.ActivityType.watching,
+                name="Searching Amazon deals"
+            )
+        )
+        log.info("Status updated: Watching 'Searching Amazon deals'")
+    except Exception as e:
+        log.error("Failed to update presence: %s", e)
+
+
 @bot.event
 async def on_ready():
     log.info("=" * 60)
@@ -55,13 +69,8 @@ async def on_ready():
     log.info("Logged in as: %s (ID: %s)", bot.user, bot.user.id)
     log.info("Guilds: %d", len(bot.guilds))
 
-    await bot.change_presence(
-        activity=discord.Activity(
-            type=discord.ActivityType.watching,
-            name="Searching Amazon deals"
-        )
-    )
-    log.info("Status updated: Watching 'Searching Amazon deals'")
+    if not update_presence.is_running():
+        update_presence.start()
 
     # Sync commands with Discord
     try:

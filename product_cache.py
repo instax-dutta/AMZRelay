@@ -9,6 +9,8 @@ log = logging.getLogger("amz_nrt.cache")
 
 
 class ProductCache:
+    MAX_CACHE_ENTRIES = 100
+
     def __init__(self, cache_dir: str = "product_cache"):
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(exist_ok=True)
@@ -21,12 +23,47 @@ class ProductCache:
             try:
                 with open(self.index_file, 'r', encoding='utf-8') as f:
                     self.index = json.load(f)
+                self._cleanup_old_entries()
                 log.info(f"loaded cache index with {len(self.index)} searches")
             except Exception as e:
                 log.warning(f"failed to load index: {e}")
                 self.index = {}
         else:
             self.index = {}
+
+    def _cleanup_old_entries(self):
+        now = datetime.now()
+        expired_keys = []
+
+        for key, entry in self.index.items():
+            try:
+                timestamp = datetime.fromisoformat(entry['timestamp'])
+                if now - timestamp > timedelta(hours=self.ttl_hours):
+                    expired_keys.append(key)
+                    cache_file = Path(entry.get('file', ''))
+                    if cache_file.exists():
+                        cache_file.unlink()
+            except Exception:
+                expired_keys.append(key)
+
+        for key in expired_keys:
+            del self.index[key]
+
+        if expired_keys:
+            log.info(f"cleaned up {len(expired_keys)} expired cache entries")
+
+        if len(self.index) > self.MAX_CACHE_ENTRIES:
+            sorted_entries = sorted(
+                self.index.items(),
+                key=lambda x: datetime.fromisoformat(x[1]['timestamp'])
+            )
+            to_remove = len(self.index) - self.MAX_CACHE_ENTRIES
+            for key, entry in sorted_entries[:to_remove]:
+                cache_file = Path(entry.get('file', ''))
+                if cache_file.exists():
+                    cache_file.unlink()
+                del self.index[key]
+            log.info(f"evicted {to_remove} oldest cache entries to maintain size limit")
 
     def _save_index(self):
         try:
@@ -64,6 +101,10 @@ class ProductCache:
                 'file': str(cache_file),
                 'product_count': len(products)
             }
+
+            if len(self.index) > self.MAX_CACHE_ENTRIES:
+                self._cleanup_old_entries()
+
             self._save_index()
 
             log.info(f"cached {len(products)} products for '{term}'")
@@ -75,8 +116,6 @@ class ProductCache:
     def get_search_results(self, term: str) -> Optional[Dict]:
         try:
             cache_file = self._get_cache_file(term)
-            if not cache_file.exists():
-                return None
 
             with open(cache_file, 'r', encoding='utf-8') as f:
                 data = json.load(f)
@@ -89,6 +128,8 @@ class ProductCache:
 
             log.info(f"cache hit for '{term}': {len(data['products'])} products")
             return data
+        except FileNotFoundError:
+            return None
         except Exception as e:
             log.warning(f"failed to load cache for '{term}': {e}")
             return None

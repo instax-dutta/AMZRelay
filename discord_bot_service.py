@@ -48,7 +48,7 @@ class AmazonScraperService:
                     total_analyzed=0,
                     non_returnable_count=0,
                     duration=time.monotonic() - start,
-                    error="Search request to Amazon failed"
+                    error=self.scraper.last_error or "Search request to Amazon failed"
                 )
 
             products = self.scraper.extract_product_info(max_products)

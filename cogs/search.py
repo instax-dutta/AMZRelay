@@ -6,7 +6,6 @@ from discord_bot_service import AmazonScraperService
 from pagination import ProductPaginator, PaginationView
 
 log = logging.getLogger("amz_nrt.cogs.search")
-service = AmazonScraperService()
 
 
 class SearchCog(commands.Cog):
@@ -25,6 +24,7 @@ class SearchCog(commands.Cog):
         count: Option(int, "Number of products to analyze (max 120)", required=False, default=50, min_value=1, max_value=120),
     ):
         await ctx.defer(ephemeral=True)
+        service = AmazonScraperService()
 
         try:
             log.info(f"search started: user_id={ctx.author.id} count={count}")
